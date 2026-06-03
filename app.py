@@ -157,6 +157,49 @@ def parse_order_block(lines):
     }
 
 
+def parse_efaktura(lines):
+    """Parse a Serbian SEF eFaktura PDF (sistem e-faktura)."""
+    naziv, adresa, racun, iznos, svrha, model, poziv = '', '', '', '', '', '', ''
+
+    text = '\n'.join(lines)
+
+    # Invoice number → svrha
+    m = re.search(r'eFaktura pod brojem[:\s]*([^\s|]+)', text)
+    if m:
+        svrha = ('Faktura ' + m.group(1))[:35]
+
+    # Model + reference number
+    m = re.search(r'pozivom na\s*\(?(\d{2})\)?\s+([\d\-]+)', text)
+    if m:
+        model = m.group(1)
+        poziv = m.group(2).replace('-', '')
+
+    # Amount — iterate all matches, last one is the confirmed total
+    for m in re.finditer(r'Iznos za pla[ćc]anje[:\s]+([\d\.]+,\d{2})', text):
+        iznos = m.group(1).replace('.', '')
+
+    # Prodavac name: line immediately after the "Prodavac" label
+    for i, line in enumerate(lines):
+        if line.strip() == 'Prodavac' and i + 1 < len(lines):
+            naziv = lines[i + 1].strip()
+            break
+
+    # Adresa: address before pipe, account after pipe
+    m = re.search(r'Adresa:\s*(.*?)\s*\|\s*(?:RS)?(\d{3}-\d+-\d{2}|\d{15,18})', text)
+    if m:
+        adresa = m.group(1).strip()
+        racun = m.group(2)
+
+    if not racun or not iznos:
+        return None
+
+    return {
+        'naziv': naziv, 'adresa': adresa, 'iznos': iznos,
+        'sifra': '221', 'svrha': svrha, 'racun': racun,
+        'model': model, 'poziv': poziv,
+    }
+
+
 def parse_pdf(path):
     try:
         import pdfplumber
@@ -169,6 +212,12 @@ def parse_pdf(path):
             for page in pdf.pages:
                 text = page.extract_text(x_tolerance=3, y_tolerance=3) or ''
                 lines = [l.strip() for l in text.split('\n') if l.strip()]
+
+                if any('eFaktura' in l for l in lines[:3]):
+                    o = parse_efaktura(lines)
+                    if o:
+                        orders.append(o)
+                    continue
 
                 # Split into order blocks at "НАЛОГ ЗА ПРЕНОС"
                 starts = [i for i, l in enumerate(lines) if l == 'НАЛОГ ЗА ПРЕНОС']
@@ -229,7 +278,8 @@ class App(tk.Tk):
         # ── PDF row ──
         pdf_frame = ttk.Frame(self)
         pdf_frame.grid(row=0, column=0, padx=12, pady=(10, 0), sticky="w")
-        ttk.Button(pdf_frame, text="📂  Učitaj PDF nalog", command=self._load_pdf).pack(side="left")
+        ttk.Button(pdf_frame, text="📂  Učitaj PDF nalog",  command=self._load_pdf).pack(side="left")
+        ttk.Button(pdf_frame, text="📄  Učitaj eFakturu",   command=self._load_efaktura).pack(side="left", padx=(8, 0))
         self.pdf_lbl = ttk.Label(pdf_frame, text="", foreground="gray")
         self.pdf_lbl.pack(side="left", padx=8)
 
@@ -293,11 +343,37 @@ class App(tk.Tk):
 
     def _load_pdf(self):
         path = filedialog.askopenfilename(
-            title="Otvori PDF nalog",
+            title="Otvori PDF nalog za prenos",
             filetypes=[("PDF fajlovi", "*.pdf"), ("Svi fajlovi", "*.*")],
         )
+        self._do_load(path, efaktura=False)
+
+    def _load_efaktura(self):
+        path = filedialog.askopenfilename(
+            title="Otvori eFakturu",
+            filetypes=[("PDF fajlovi", "*.pdf"), ("Svi fajlovi", "*.*")],
+        )
+        self._do_load(path, efaktura=True)
+
+    def _do_load(self, path, efaktura=False):
         if not path:
             return
+
+        # Verify format when loaded via eFaktura button
+        if efaktura:
+            try:
+                import pdfplumber
+                with pdfplumber.open(path) as pdf:
+                    text = pdf.pages[0].extract_text(x_tolerance=3, y_tolerance=3) or ''
+                    lines = [l.strip() for l in text.split('\n') if l.strip()]
+                if not any('eFaktura' in l for l in lines[:3]):
+                    messagebox.showwarning("Nije eFaktura",
+                                           "Ovaj PDF nije u SEF eFaktura formatu.\n"
+                                           "Koristite 'Učitaj PDF nalog' za naloge za prenos.")
+                    return
+            except Exception as ex:
+                messagebox.showerror("Greška", str(ex))
+                return
 
         self.pdf_lbl.config(text="Čitam PDF…", foreground="gray")
         self.update()
@@ -311,17 +387,21 @@ class App(tk.Tk):
 
         if not orders:
             self.pdf_lbl.config(text="")
-            messagebox.showwarning("Ništa nije pronađeno",
-                                   "Nisu pronađeni nalozi za prenos u ovom PDF-u.")
+            if efaktura:
+                messagebox.showwarning("Nije pronađeno",
+                                       "eFaktura je prepoznata ali podaci o plaćanju nisu pronađeni.\n"
+                                       "Moguće da ovaj tip fakture nije podržan.")
+            else:
+                messagebox.showwarning("Ništa nije pronađeno",
+                                       "Nisu pronađeni nalozi za prenos u ovom PDF-u.")
             return
 
         fname = os.path.basename(path)
 
         if len(orders) == 1:
             self._fill_form(orders[0])
-            self.pdf_lbl.config(text=f"✓ {fname}  (1 nalog)", foreground="green")
+            self.pdf_lbl.config(text=f"✓ {fname}", foreground="green")
         else:
-            # Let user pick
             for o in orders:
                 o['recip_label'] = o['naziv'] or '?'
             dlg = SelectOrderDialog(self, orders)
